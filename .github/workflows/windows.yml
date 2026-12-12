@@ -1,0 +1,28 @@
+name: Build CC Switch for Windows x64
+on:
+  push:
+    branches: [build-windows-local]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: farion1231/cc-switch
+          ref: fe60b3a3e416a7bfe624d1312fff8b90ef40726e
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: pnpm/action-setup@v4
+      - run: rustup show active-toolchain
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm tauri build --no-bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CC-Switch-Windows-x64-fe60b3a
+          path: src-tauri/target/release/cc-switch.exe
+          if-no-files-found: error
+          retention-days: 7
