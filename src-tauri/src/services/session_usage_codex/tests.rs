@@ -2552,6 +2552,36 @@ fn assert_codex_costs(db: &Database, expected: &[(&str, i64, &str)]) -> Result<(
 }
 
 #[test]
+fn codex_ultrafast_requires_all_six_decimal_costs_to_match() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    let dir = tempdir().unwrap();
+    let file = rollout_path(dir.path(), PARENT_ID);
+    let model = "gpt-6.2-sol";
+    let mut ultra = turn_context_for_model_at(model, "2026-12-01T00:00:01Z");
+    ultra["payload"]["service_tier"] = serde_json::json!("ultrafast");
+    write_jsonl(
+        &file,
+        &[
+            session_meta(PARENT_ID),
+            ultra,
+            token_count_at(108, 58, 10, "2026-12-01T00:00:02Z"),
+            token_count_at(216, 116, 20, "2026-12-01T00:00:03Z"),
+        ],
+    );
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 2);
+    lock_conn!(db.conn).execute_batch(
+        "UPDATE session_log_sync SET parser_state='codex-pricing-v1';
+         UPDATE proxy_request_logs SET cost_multiplier='1.0', input_cost_usd='0.000100',
+             output_cost_usd='0.000100', cache_read_cost_usd='0.000005',
+             cache_creation_cost_usd='0.000000', total_cost_usd='0.000205';
+         UPDATE proxy_request_logs SET input_cost_usd='0.000101'
+             WHERE created_at=strftime('%s','2026-12-01T00:00:03Z');",
+    )?;
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
+    assert_codex_costs(&db, &[(model, 3, "0.0006174"), (model, 1, "0.000205")])
+}
+
+#[test]
 fn codex_ultrafast_prices_by_request_time_and_repairs_v1_once() -> Result<(), AppError> {
     let db = Database::memory()?;
     let dir = tempdir().unwrap();

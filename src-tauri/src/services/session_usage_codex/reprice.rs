@@ -94,6 +94,12 @@ pub(super) fn repair(
             let costs = codex_costs(&usage, model, price, multiplier);
             let legacy = cost_columns("codex", &usage, price.as_ref(), Decimal::ONE);
             let standard = codex_costs(&usage, model, price, Decimal::ONE);
+            // Old missing-price backfills truncated each field to six decimals.
+            // Match all five strings rather than relaxing the total-cost comparison.
+            let fixed = legacy.each_ref().map(|value| {
+                let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+                format!("{whole}.{fraction:0<6.6}")
+            });
 
             // Only replace the old estimate, a zero amount or the standard rate
             // just calculated by startup backfill. Preserve custom historical costs.
@@ -106,7 +112,9 @@ pub(super) fn repair(
                     AND cache_read_tokens=?12 AND cache_creation_tokens=?13
                     AND input_token_semantics=?14 AND pricing_model IS NULL
                     AND CAST(cost_multiplier AS REAL)=1
-                    AND CAST(total_cost_usd AS REAL) IN (0, CAST(?15 AS REAL), CAST(?16 AS REAL))",
+                    AND (CAST(total_cost_usd AS REAL) IN (0, CAST(?15 AS REAL), CAST(?16 AS REAL))
+                         OR (?17 AND (input_cost_usd, output_cost_usd, cache_read_cost_usd,
+                             cache_creation_cost_usd, total_cost_usd) = (?18, ?19, ?20, ?21, ?22)))",
             )?
             .execute(rusqlite::params![
                 costs[0],
@@ -124,7 +132,13 @@ pub(super) fn repair(
                 usage.cache_creation_tokens,
                 INPUT_TOKEN_SEMANTICS_TOTAL,
                 legacy[4],
-                standard[4]
+                standard[4],
+                event.tier == SpeedTier::Ultrafast,
+                fixed[0],
+                fixed[1],
+                fixed[2],
+                fixed[3],
+                fixed[4]
             ])?;
         }
         tx.commit()?;
