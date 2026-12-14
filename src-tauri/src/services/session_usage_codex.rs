@@ -1340,7 +1340,8 @@ fn inherit_continuation_tier(
         return;
     }
     *tier_known = true;
-    if let Some(speed) = continuation_tier(file_path, meta_thread_id, history_base_id, rollout_index)
+    if let Some(speed) =
+        continuation_tier(file_path, meta_thread_id, history_base_id, rollout_index)
     {
         *current_tier = speed;
     }

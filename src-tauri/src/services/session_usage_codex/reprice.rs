@@ -11,10 +11,12 @@ pub(super) fn needs_repair(state: Option<&str>) -> bool {
 }
 
 pub(super) fn mark_checked(db: &Database, path: &str) -> Result<(), AppError> {
-    lock_conn!(db.conn).prepare_cached(
-        "UPDATE session_log_sync SET parser_state = ?1
+    lock_conn!(db.conn)
+        .prepare_cached(
+            "UPDATE session_log_sync SET parser_state = ?1
          WHERE file_path = ?2 AND (parser_state IS NULL OR parser_state = ?3)",
-    )?.execute([VERSION, path, PREVIOUS])?;
+        )?
+        .execute([VERSION, path, PREVIOUS])?;
     Ok(())
 }
 
