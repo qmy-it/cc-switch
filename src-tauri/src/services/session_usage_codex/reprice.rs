@@ -3,12 +3,18 @@
 
 use super::*;
 
-pub(super) const VERSION: &str = "codex-pricing-v1";
+const PREVIOUS: &str = "codex-pricing-v1";
+pub(super) const VERSION: &str = "codex-pricing-v1-ultrafast";
+
+pub(super) fn needs_repair(state: Option<&str>) -> bool {
+    matches!(state, None | Some(PREVIOUS))
+}
 
 pub(super) fn mark_checked(db: &Database, path: &str) -> Result<(), AppError> {
     lock_conn!(db.conn).prepare_cached(
-        "UPDATE session_log_sync SET parser_state = ?1 WHERE file_path = ?2 AND parser_state IS NULL",
-    )?.execute([VERSION, path])?;
+        "UPDATE session_log_sync SET parser_state = ?1
+         WHERE file_path = ?2 AND (parser_state IS NULL OR parser_state = ?3)",
+    )?.execute([VERSION, path, PREVIOUS])?;
     Ok(())
 }
 
@@ -40,6 +46,7 @@ pub(super) fn repair(
     id: &str,
     replay_prefix: usize,
     offset: i64,
+    ultrafast_only: bool,
     cache: &mut HashMap<String, Option<ModelPricing>>,
 ) -> Result<(), AppError> {
     let events = parsed
@@ -49,7 +56,9 @@ pub(super) fn repair(
         .chain(&parsed.usage_record_events)
         .filter(|event| {
             event.line_offset <= offset
-                && (event.fast || event.delta.input > codex_pricing::LONG_CONTEXT_THRESHOLD)
+                && (!ultrafast_only || event.tier == SpeedTier::Ultrafast)
+                && (event.tier != SpeedTier::Standard
+                    || event.delta.input > codex_pricing::LONG_CONTEXT_THRESHOLD)
                 && codex_pricing::supports_tiers(&event.model)
         })
         .collect::<Vec<_>>();
@@ -76,7 +85,10 @@ pub(super) fn repair(
             let price = cache
                 .entry(model.clone())
                 .or_insert_with(|| find_codex_pricing(&tx, model));
-            let multiplier = codex_pricing::multiplier(model, event.fast);
+            let multiplier = event.tier.session_multiplier(model, timestamp.timestamp());
+            if event.tier == SpeedTier::Ultrafast && multiplier == Decimal::ONE {
+                continue;
+            }
             let costs = codex_costs(&usage, model, price, multiplier);
             let legacy = cost_columns("codex", &usage, price.as_ref(), Decimal::ONE);
             let standard = codex_costs(&usage, model, price, Decimal::ONE);

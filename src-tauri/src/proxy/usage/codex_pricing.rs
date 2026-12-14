@@ -6,17 +6,51 @@ use super::calculator::ModelPricing;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeedTier {
+    Standard,
+    Fast,
+    Ultrafast,
+}
+
+impl SpeedTier {
+    pub(crate) fn from_settings(settings: &Value) -> Option<Self> {
+        Some(match settings.get("service_tier")?.as_str() {
+            Some("priority" | "fast") => Self::Fast,
+            Some("ultrafast") => Self::Ultrafast,
+            _ => Self::Standard,
+        })
+    }
+
+    pub(crate) fn session_multiplier(self, model: &str, created_at: i64) -> Decimal {
+        match self {
+            Self::Standard => Decimal::ONE,
+            Self::Fast => multiplier(model, true),
+            Self::Ultrafast => {
+                // GPT-6.2 promotion ends at 2027-03-01 00:00 Pacific (08:00 UTC).
+                // https://developers.openai.com/api/docs/models/gpt-6.2-sol
+                const PROMO_END: i64 = 1_803_888_000;
+                match crate::services::usage_stats::codex_pricing_model(model).as_str() {
+                    "gpt-6.2-sol" | "gpt-6.2-astra" if created_at < PROMO_END => Decimal::from(3),
+                    "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6-astra" => {
+                        Decimal::from(6)
+                    }
+                    _ => Decimal::ONE,
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn fast_tier(settings: &Value) -> Option<bool> {
-    settings
-        .get("service_tier")
-        .map(|tier| matches!(tier.as_str(), Some("priority" | "fast")))
+    SpeedTier::from_settings(settings).map(|tier| tier == SpeedTier::Fast)
 }
 
 /// `thread_settings_applied` carries a complete `ThreadSettingsSnapshot`, which
 /// skips `service_tier` once it is cleared: a missing tier means Standard here,
 /// unlike a partial `turn_context`, where it means "unchanged".
-pub(crate) fn snapshot_fast(thread_settings: &Value) -> bool {
-    fast_tier(thread_settings).unwrap_or(false)
+pub(crate) fn snapshot_tier(thread_settings: &Value) -> SpeedTier {
+    SpeedTier::from_settings(thread_settings).unwrap_or(SpeedTier::Standard)
 }
 
 pub(crate) fn response_tier(value: &Value) -> Option<bool> {

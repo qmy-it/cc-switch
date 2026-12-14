@@ -2552,6 +2552,47 @@ fn assert_codex_costs(db: &Database, expected: &[(&str, i64, &str)]) -> Result<(
 }
 
 #[test]
+fn codex_ultrafast_prices_by_request_time_and_repairs_v1_once() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    let dir = tempdir().unwrap();
+    let file = rollout_path(dir.path(), PARENT_ID);
+    let model = "gpt-6.2-sol";
+    let mut ultra = thread_settings_at(serde_json::json!(model), "2027-03-01T07:59:58Z");
+    ultra["payload"]["thread_settings"]["service_tier"] = serde_json::json!("ultrafast");
+    let mut fast = turn_context_for_model_at(model, "2027-03-01T08:00:01Z");
+    fast["payload"]["service_tier"] = serde_json::json!("priority");
+    write_jsonl(
+        &file,
+        &[
+            session_meta(PARENT_ID),
+            ultra,
+            token_count_at(100, 50, 10, "2027-03-01T07:59:59Z"),
+            token_count_at(200, 100, 20, "2027-03-01T08:00:00Z"),
+            fast,
+            token_count_at(300, 150, 30, "2027-03-01T08:00:02Z"),
+            thread_settings_at(serde_json::json!(model), "2027-03-01T08:00:03Z"),
+            token_count_at(400, 200, 40, "2027-03-01T08:00:04Z"),
+        ],
+    );
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 4);
+    let expected = [
+        (model, 3, "0.000615"),
+        (model, 6, "0.00123"),
+        (model, 2, "0.00041"),
+        (model, 1, "0.000205"),
+    ];
+    assert_codex_costs(&db, &expected)?;
+    lock_conn!(db.conn).execute_batch(
+        "UPDATE session_log_sync SET parser_state='codex-pricing-v1';
+         UPDATE proxy_request_logs SET cost_multiplier='1', total_cost_usd='0.000205'
+         WHERE cost_multiplier IN ('3','6');",
+    )?;
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
+    assert_codex_costs(&db, &expected)?;
+    assert_unchanged_codex_file_is_skipped(&db, &file)
+}
+
+#[test]
 fn codex_fast_pricing_follows_each_request_and_survives_backfill() -> Result<(), AppError> {
     let db = Database::memory()?;
     let dir = tempdir().unwrap();
@@ -5008,6 +5049,16 @@ fn replay_real_codex_corpus() -> Result<(), AppError> {
         if source.is_dir() {
             std::os::unix::fs::symlink(&source, temp.path().join(".codex").join(directory))
                 .expect("symlink rollout directory");
+        }
+    }
+    // Windows symlinks can require elevated privileges. Copy only explicitly selected logs.
+    #[cfg(windows)]
+    if std::env::var_os("CODEX_REPLAY_ROOT").is_some() {
+        for source in collect_codex_session_files(&real_codex) {
+            let relative = source.strip_prefix(&real_codex).unwrap();
+            let target = temp.path().join(".codex").join(relative);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::copy(source, target).unwrap();
         }
     }
     let env = crate::test_support::EnvVars::new().set("CC_SWITCH_TEST_HOME", temp.path());

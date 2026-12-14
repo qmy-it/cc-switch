@@ -1,0 +1,41 @@
+name: Windows Codex Ultrafast
+on:
+  push:
+    branches: [feature/codex-ultrafast]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-2022
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- session_usage_codex codex_pricing --test-threads=1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: codex-replay-tests
+          path: src-tauri/target/debug/deps/cc_switch_lib-*.exe
+          if-no-files-found: error
+          retention-days: 1
+      - run: cargo fmt --check --manifest-path src-tauri/Cargo.toml
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm tauri build --no-bundle
+      - uses: actions/upload-artifact@v6
+        with:
+          name: CC-Switch-Ultrafast-Windows-x64
+          path: src-tauri/target/release/cc-switch.exe
+          if-no-files-found: error
+          retention-days: 7
