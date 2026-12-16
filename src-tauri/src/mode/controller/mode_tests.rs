@@ -3698,6 +3698,36 @@ async fn set_member(state: &AppState, id: &str, enabled: bool) -> Vec<StackMembe
     stack_views(state, &AppType::Claude).unwrap().members
 }
 
+#[test]
+fn stack_picker_keeps_custom_names_and_full_routing_ids() {
+    let provider = claude(
+        "test",
+        "https://test.example",
+        json!({
+            "ANTHROPIC_MODEL": "deepseek-flash",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "fc/claude-opus-5-5",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "fc/Opus 5.5",
+        }),
+    );
+    let mut projection = ClaudeProjection::default();
+    with_stack_models(&mut projection, &stack::claude_models("test", &provider));
+    assert_eq!(
+        projection.top[CLAUDE_MODEL_PICKER]["options"],
+        json!([
+            {
+                "model": "ccs-claude-test--deepseek-flash",
+                "label": "deepseek-flash",
+                "description": "\u{200b}",
+            },
+            {
+                "model": "ccs-claude-test--fc/claude-opus-5-5",
+                "label": "fc/Opus 5.5",
+                "description": "\u{200b}",
+            }
+        ])
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn stack_models_join_the_claude_contract_and_leave_with_it() {
@@ -3715,8 +3745,8 @@ async fn stack_models_join_the_claude_contract_and_leave_with_it() {
         Some(vec!["ccs-claude-a--claude-sonnet-4-6".to_string()])
     );
     let options = &settings()[CLAUDE_MODEL_PICKER]["options"][0];
-    assert_eq!(options["label"], "claude-sonnet-4-6（A）");
-    assert_eq!(options["description"], "A · claude-sonnet-4-6 · 200K");
+    assert_eq!(options["label"], "claude-sonnet-4-6");
+    assert_eq!(options["description"], "\u{200b}");
     let env = settings()["env"].clone();
     assert!(env.get(DISCOVERY_ENV).is_none(), "{env}");
     for role in ["HAIKU", "SONNET", "OPUS", "FABLE"] {

@@ -245,8 +245,9 @@ fn with_stack_models(projection: &mut ClaudeProjection, stack: &[StackModel]) {
         .map(|model| {
             json!({
                 "model": model.id,
-                "label": model.display_name,
-                "description": model.description,
+                "label": model.name,
+                // Claude Code 会给空描述自动补上路由 ID。零宽空格让自定义项只显示模型名。
+                "description": "\u{200b}",
             })
         })
         .collect();
