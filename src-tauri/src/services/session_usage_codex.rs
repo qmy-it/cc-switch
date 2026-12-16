@@ -54,6 +54,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 mod reprice;
 
 const CODEX_THREAD_REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
+const CODEX_PROVIDER: &str = "_codex_session";
+const ORCA_PROVIDER: &str = "_orca_codex_session";
 
 /// 累计 token 用量（跟踪 total_token_usage 字段）
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -693,8 +695,8 @@ pub(crate) fn reset_codex_usage_on_conn(
         && sqlite_column_exists(conn, "usage_daily_rollups", "provider_id")?
     {
         conn.execute(
-            "DELETE FROM usage_daily_rollups WHERE provider_id = '_codex_session'",
-            [],
+            "DELETE FROM usage_daily_rollups WHERE provider_id IN (?1, ?2)",
+            [CODEX_PROVIDER, ORCA_PROVIDER],
         )
         .map_err(|error| AppError::Database(format!("清理 Codex 用量汇总失败: {error}")))?;
     }
@@ -1141,19 +1143,28 @@ pub(crate) fn sync_codex_usage_with_cursors(
     db: &Database,
     cursors: &crate::services::session_usage::SyncCursors,
 ) -> Result<SessionSyncResult, AppError> {
-    let codex_dir = get_codex_config_dir();
-    let files = collect_codex_session_files(&codex_dir);
     #[cfg(windows)]
-    let files = {
-        let app_data = crate::config::test_home_override()
-            .map(|home| home.join("AppData/Roaming"))
-            .or_else(dirs::config_dir);
-        let mut files = files;
-        if let Some(root) = app_data {
-            append_orca_sessions(&mut files, &root.join("orca/codex-accounts"));
-        }
-        files
-    };
+    let accounts = crate::config::test_home_override()
+        .map(|home| home.join("AppData/Roaming"))
+        .or_else(dirs::config_dir)
+        .map(|root| root.join("orca/codex-accounts"));
+    #[cfg(not(windows))]
+    let accounts: Option<PathBuf> = None;
+    sync_codex_homes(db, cursors, &get_codex_config_dir(), accounts.as_deref())
+}
+
+fn sync_codex_homes(
+    db: &Database,
+    cursors: &crate::services::session_usage::SyncCursors,
+    codex_dir: &Path,
+    accounts: Option<&Path>,
+) -> Result<SessionSyncResult, AppError> {
+    // Keep primary rollouts first so an Orca copy cannot claim the same request.
+    let mut files = collect_codex_session_files(codex_dir);
+    let primary_count = files.len();
+    if let Some(accounts) = accounts {
+        append_orca_sessions(&mut files, accounts, codex_dir);
+    }
     let rollout_index = build_rollout_index(&files);
     let mut pass = CodexSyncPass::from_cursors(std::borrow::Cow::Borrowed(cursors));
 
@@ -1166,8 +1177,13 @@ pub(crate) fn sync_codex_usage_with_cursors(
         errors: vec![],
     };
 
-    for file_path in &files {
-        match sync_single_codex_file(db, file_path, &rollout_index, &mut pass) {
+    for (i, file_path) in files.iter().enumerate() {
+        let provider = if i < primary_count {
+            CODEX_PROVIDER
+        } else {
+            ORCA_PROVIDER
+        };
+        match sync_single_codex_file(db, file_path, &rollout_index, &mut pass, provider) {
             Ok(file_result) => {
                 result.imported = result.imported.saturating_add(file_result.imported);
                 result.skipped = result.skipped.saturating_add(file_result.skipped);
@@ -1203,19 +1219,16 @@ pub(crate) fn sync_codex_usage_with_cursors(
 
 // Orca keeps one Codex home per account. Build a single rollout index so
 // continuation pages and copied sessions share the normal Codex deduplication.
-#[cfg(windows)]
-fn append_orca_sessions(files: &mut Vec<PathBuf>, accounts: &Path) {
+fn append_orca_sessions(files: &mut Vec<PathBuf>, accounts: &Path, codex_dir: &Path) {
     let Ok(entries) = fs::read_dir(accounts) else {
         return;
     };
     for entry in entries.flatten() {
         let home = entry.path().join("home");
-        if home.join(".orca-managed-home").is_file() {
+        if home != codex_dir && home.join(".orca-managed-home").is_file() {
             files.extend(collect_codex_session_files(&home));
         }
     }
-    files.sort();
-    files.dedup();
 }
 
 /// 收集所有 Codex 会话 JSONL 文件
@@ -2861,6 +2874,7 @@ fn sync_single_codex_file(
     file_path: &Path,
     rollout_index: &RolloutIndex,
     pass: &mut CodexSyncPass,
+    provider: &str,
 ) -> Result<CodexFileSyncResult, AppError> {
     let file_path_str = file_path.to_string_lossy().to_string();
 
@@ -3131,6 +3145,7 @@ fn sync_single_codex_file(
             match insert_codex_session_entry_on_conn(
                 &tx,
                 &request_id,
+                provider,
                 &event.delta,
                 &event.model,
                 event.tier,
@@ -3183,6 +3198,7 @@ fn insert_codex_session_entry(
     insert_codex_session_entry_on_conn(
         &conn,
         request_id,
+        CODEX_PROVIDER,
         delta,
         model,
         SpeedTier::Standard,
@@ -3204,6 +3220,7 @@ fn insert_codex_session_entry(
 fn insert_codex_session_entry_on_conn(
     conn: &rusqlite::Connection,
     request_id: &str,
+    provider: &str,
     delta: &DeltaTokens,
     model: &str,
     tier: SpeedTier,
@@ -3269,7 +3286,7 @@ fn insert_codex_session_entry_on_conn(
         )
         .and_then(|mut stmt| stmt.execute(rusqlite::params![
                 request_id,
-                "_codex_session",    // provider_id
+                provider,            // provider_id
                 "codex",             // app_type
                 model,
                 model,               // request_model = model

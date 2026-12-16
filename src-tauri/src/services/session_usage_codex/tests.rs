@@ -603,7 +603,8 @@ fn sync_test_file(
         .map(|path| path.to_path_buf())
         .collect::<Vec<_>>();
     let mut pass = CodexSyncPass::load(db)?;
-    sync_single_codex_file(db, file, &build_rollout_index(&files), &mut pass)
+    let index = build_rollout_index(&files);
+    sync_single_codex_file(db, file, &index, &mut pass, CODEX_PROVIDER)
 }
 
 fn assert_unchanged_codex_file_is_skipped(db: &Database, file: &Path) -> Result<(), AppError> {
@@ -2978,9 +2979,8 @@ fn test_parse_cumulative_tokens_alt_field_names() {
     assert_eq!(tokens.cached_input, 500);
 }
 
-#[cfg(windows)]
 #[test]
-fn orca_accounts_share_codex_usage_without_rebilling_copied_rollouts() -> Result<(), AppError> {
+fn orca_accounts_have_separate_stats_without_rebilling_copied_rollouts() -> Result<(), AppError> {
     let db = Database::memory()?;
     let dir = tempdir().unwrap();
     let primary = dir.path().join(".codex");
@@ -3016,21 +3016,27 @@ fn orca_accounts_share_codex_usage_without_rebilling_copied_rollouts() -> Result
         ],
     );
 
-    let mut files = collect_codex_session_files(&primary);
-    append_orca_sessions(&mut files, &accounts);
-    assert_eq!(files.len(), 3);
-    let index = build_rollout_index(&files);
     for expected in [2, 0] {
-        let mut pass = CodexSyncPass::load(&db)?;
-        let mut imported = 0;
-        for file in &files {
-            imported += sync_single_codex_file(&db, file, &index, &mut pass)?.imported;
-        }
-        assert_eq!(imported, expected);
+        let cursors = crate::services::session_usage::load_sync_cursors(&db)?;
+        let result = sync_codex_homes(&db, &cursors, &primary, Some(&accounts))?;
+        assert!(result.errors.is_empty());
+        assert_eq!(result.files_scanned, 3);
+        assert_eq!(result.imported, expected);
     }
+    let stats = db.get_provider_stats(None, None, Some("codex"), None, None)?;
+    assert_eq!(stats.len(), 2);
+    let official = stats.iter().find(|s| s.provider_id == CODEX_PROVIDER);
+    let codex = official.unwrap();
+    assert_eq!(codex.provider_name, "Codex (Session)");
+    assert_eq!(codex.request_count, 1);
+    let orca = db.get_provider_stats(None, None, Some("codex"), Some("Orca (Session)"), None)?;
+    assert_eq!(orca.len(), 1);
+    assert_eq!(orca[0].provider_id, ORCA_PROVIDER);
+    assert_eq!(orca[0].request_count, 1);
+    assert_eq!(orca[0].total_tokens, 220);
     let count: i64 = lock_conn!(db.conn).query_row(
-        "SELECT COUNT(*) FROM proxy_request_logs WHERE model='gpt-6.2-sol' AND cost_multiplier='3'",
-        [],
+        "SELECT COUNT(*) FROM proxy_request_logs WHERE provider_id=?1 AND cost_multiplier='3'",
+        [ORCA_PROVIDER],
         |row| row.get(0),
     )?;
     assert_eq!(count, 1);
@@ -4957,10 +4963,12 @@ fn reset_codex_usage_only_removes_codex_rows_and_structural_cursors() -> Result<
                     created_at, data_source
                  ) VALUES
                     ('codex-row', '_codex_session', 'codex', 'gpt', 1, 1, 0, 0, 200, 1, 'codex_session'),
+                    ('orca-row', '_orca_codex_session', 'codex', 'gpt', 1, 1, 0, 0, 200, 1, 'codex_session'),
                     ('gemini-row', '_gemini_session', 'gemini', 'gemini', 1, 1, 0, 0, 200, 1, 'gemini_session');
                  INSERT INTO usage_daily_rollups (date, app_type, provider_id, model)
                  VALUES
                     ('2026-07-10', 'codex', '_codex_session', 'gpt'),
+                    ('2026-07-10', 'codex', '_orca_codex_session', 'gpt'),
                     ('2026-07-10', 'gemini', '_gemini_session', 'gemini');",
         )?;
         for path in [
@@ -4989,7 +4997,7 @@ fn reset_codex_usage_only_removes_codex_rows_and_structural_cursors() -> Result<
             |row| row.get(0),
         )?;
         let codex_rollups: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM usage_daily_rollups WHERE provider_id = '_codex_session'",
+            "SELECT COUNT(*) FROM usage_daily_rollups WHERE app_type = 'codex'",
             [],
             |row| row.get(0),
         )?;
@@ -5107,6 +5115,7 @@ fn cached_tokens_never_exceed_the_input_they_belong_to() -> Result<(), AppError>
 /// 结果快照。用于性能改动的行为等价验证：改动前后各跑一次，两侧
 /// `CODEX_REPLAY_OUT` 文件必须逐字节相同。
 /// `CODEX_REPLAY_ROOT` 可指定包含这两个目录的固定语料快照。
+/// `CODEX_REPLAY_ORCA_ACCOUNTS` 可同时指定 Orca 的 codex-accounts 快照目录。
 ///
 /// ```bash
 /// CODEX_REPLAY_OUT=/tmp/replay.tsv \
@@ -5160,8 +5169,13 @@ fn replay_real_codex_corpus() -> Result<(), AppError> {
     } else {
         Database::memory()?
     };
+    let accounts = std::env::var_os("CODEX_REPLAY_ORCA_ACCOUNTS").map(PathBuf::from);
+    let sync = || {
+        let cursors = crate::services::session_usage::load_sync_cursors(&db)?;
+        sync_codex_homes(&db, &cursors, &get_codex_config_dir(), accounts.as_deref())
+    };
     let start = std::time::Instant::now();
-    let result = sync_codex_usage(&db)?;
+    let result = sync()?;
     let full_elapsed = start.elapsed();
     eprintln!(
         "[REPLAY] full reimport: imported={} skipped={} suspected_dup={} deferred={} files={} errors={} elapsed={:.2?}",
@@ -5175,7 +5189,7 @@ fn replay_real_codex_corpus() -> Result<(), AppError> {
     );
 
     let start = std::time::Instant::now();
-    let steady = sync_codex_usage(&db)?;
+    let steady = sync()?;
     eprintln!(
         "[REPLAY] steady pass: imported={} deferred={} elapsed={:.2?}",
         steady.imported,
