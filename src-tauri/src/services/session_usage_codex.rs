@@ -1143,6 +1143,17 @@ pub(crate) fn sync_codex_usage_with_cursors(
 ) -> Result<SessionSyncResult, AppError> {
     let codex_dir = get_codex_config_dir();
     let files = collect_codex_session_files(&codex_dir);
+    #[cfg(windows)]
+    let files = {
+        let app_data = crate::config::test_home_override()
+            .map(|home| home.join("AppData/Roaming"))
+            .or_else(dirs::config_dir);
+        let mut files = files;
+        if let Some(root) = app_data {
+            append_orca_sessions(&mut files, &root.join("orca/codex-accounts"));
+        }
+        files
+    };
     let rollout_index = build_rollout_index(&files);
     let mut pass = CodexSyncPass::from_cursors(std::borrow::Cow::Borrowed(cursors));
 
@@ -1188,6 +1199,23 @@ pub(crate) fn sync_codex_usage_with_cursors(
     }
 
     Ok(result)
+}
+
+// Orca keeps one Codex home per account. Build a single rollout index so
+// continuation pages and copied sessions share the normal Codex deduplication.
+#[cfg(windows)]
+fn append_orca_sessions(files: &mut Vec<PathBuf>, accounts: &Path) {
+    let Ok(entries) = fs::read_dir(accounts) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let home = entry.path().join("home");
+        if home.join(".orca-managed-home").is_file() {
+            files.extend(collect_codex_session_files(&home));
+        }
+    }
+    files.sort();
+    files.dedup();
 }
 
 /// 收集所有 Codex 会话 JSONL 文件

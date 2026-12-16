@@ -2978,6 +2978,65 @@ fn test_parse_cumulative_tokens_alt_field_names() {
     assert_eq!(tokens.cached_input, 500);
 }
 
+#[cfg(windows)]
+#[test]
+fn orca_accounts_share_codex_usage_without_rebilling_copied_rollouts() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    let dir = tempdir().unwrap();
+    let primary = dir.path().join(".codex");
+    let accounts = dir.path().join("orca/codex-accounts");
+    let first = accounts.join("first/home");
+    let second = accounts.join("second/home");
+    for home in [&primary, &first, &second] {
+        fs::create_dir_all(home.join("sessions")).unwrap();
+    }
+    for home in [&first, &second] {
+        fs::write(home.join(".orca-managed-home"), "managed").unwrap();
+    }
+    let original = rollout_path(&primary.join("sessions"), PARENT_ID);
+    write_jsonl(
+        &original,
+        &[
+            session_meta(PARENT_ID),
+            turn_context(),
+            token_count(100, 50, 10),
+        ],
+    );
+    fs::copy(&original, rollout_path(&first.join("sessions"), PARENT_ID)).unwrap();
+    let archived = second.join("archived_sessions");
+    fs::create_dir_all(&archived).unwrap();
+    let mut ultra = turn_context_for_model_at("gpt-6.2-sol", "2026-12-01T00:00:01Z");
+    ultra["payload"]["service_tier"] = serde_json::json!("ultrafast");
+    write_jsonl(
+        &rollout_path(&archived, CHILD_A_ID),
+        &[
+            session_meta(CHILD_A_ID),
+            ultra,
+            token_count_at(200, 100, 20, "2026-12-01T00:00:02Z"),
+        ],
+    );
+
+    let mut files = collect_codex_session_files(&primary);
+    append_orca_sessions(&mut files, &accounts);
+    assert_eq!(files.len(), 3);
+    let index = build_rollout_index(&files);
+    for expected in [2, 0] {
+        let mut pass = CodexSyncPass::load(&db)?;
+        let mut imported = 0;
+        for file in &files {
+            imported += sync_single_codex_file(&db, file, &index, &mut pass)?.imported;
+        }
+        assert_eq!(imported, expected);
+    }
+    let count: i64 = lock_conn!(db.conn).query_row(
+        "SELECT COUNT(*) FROM proxy_request_logs WHERE model='gpt-6.2-sol' AND cost_multiplier='3'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 1);
+    Ok(())
+}
+
 #[test]
 fn test_collect_codex_session_files_nonexistent() {
     let files = collect_codex_session_files(Path::new("/nonexistent/path"));
