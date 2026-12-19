@@ -584,6 +584,7 @@ function ProviderFormFull({
     setPromptCacheRouting(initialData?.meta?.promptCacheRouting ?? "auto");
     setCustomUserAgent(initialData?.meta?.customUserAgent ?? "");
     setBillingMultiplier(initialData?.meta?.billingMultiplier ?? "");
+    setPeakPricing(initialData?.meta?.peakPricing);
     setLocalProxyHeadersOverride(
       formatRequestOverrideObject(
         initialData?.meta?.localProxyRequestOverrides?.headers,
@@ -840,6 +841,9 @@ function ProviderFormFull({
   const [billingMultiplier, setBillingMultiplier] = useState(
     initialData?.meta?.billingMultiplier ?? "",
   );
+  const [peakPricing, setPeakPricing] = useState(
+    initialData?.meta?.peakPricing,
+  );
   // 只有走本地路由的应用记得到按供应商的花费；官方卡的花费跟单价无关，不显示。
   const supportsBillingMultiplier =
     appHas(appId, "localProxy") && category !== "official";
@@ -938,15 +942,17 @@ function ProviderFormFull({
         ? "openai_chat"
         : initialData?.meta?.apiFormat === "anthropic"
           ? "anthropic"
-          : initialData?.meta?.apiFormat === "openai_responses"
-            ? "openai_responses"
-            : (codexApiFormatFromWireApi(
-                extractCodexWireApi(
-                  typeof initialData?.settingsConfig?.config === "string"
-                    ? initialData.settingsConfig.config
-                    : "",
-                ),
-              ) ?? "openai_responses");
+          : initialData?.meta?.apiFormat === "gemini_native"
+            ? "gemini_native"
+            : initialData?.meta?.apiFormat === "openai_responses"
+              ? "openai_responses"
+              : (codexApiFormatFromWireApi(
+                  extractCodexWireApi(
+                    typeof initialData?.settingsConfig?.config === "string"
+                      ? initialData.settingsConfig.config
+                      : "",
+                  ),
+                ) ?? "openai_responses");
 
   const initialCodexCopilotApiFormat =
     initialData?.meta?.codexCopilotApiFormat ?? "auto";
@@ -1097,10 +1103,17 @@ function ProviderFormFull({
         }))
         .filter((entry) => !(entry.preset as CodexProviderPreset).hidden);
     } else if (usesGeminiStyleForm(appId)) {
-      return geminiProviderPresets.map<PresetEntry>((preset, index) => ({
-        id: `gemini-${index}`,
-        preset,
-      }));
+      return geminiProviderPresets
+        .map<PresetEntry>((preset, index) => ({
+          id: `gemini-${index}`,
+          preset,
+        }))
+        .filter(
+          // Gemini CLI 只会发原生格式，Chat 格式的预设选了也用不了
+          (entry) =>
+            appId === "agy" ||
+            !(entry.preset as GeminiProviderPreset).apiFormat,
+        );
     } else if (appId === "opencode") {
       return opencodeProviderPresets.map<PresetEntry>((preset, index) => ({
         id: `opencode-${index}`,
@@ -2445,6 +2458,8 @@ function ProviderFormFull({
       )
         nextMeta.billingMultiplier = billingMultiplier.trim();
       else delete nextMeta.billingMultiplier;
+      if (peakPricing === undefined) delete nextMeta.peakPricing;
+      else nextMeta.peakPricing = peakPricing;
     }
     payload.meta = nextMeta;
 
@@ -2945,6 +2960,10 @@ function ProviderFormFull({
               onBillingMultiplierChange={
                 supportsBillingMultiplier ? setBillingMultiplier : undefined
               }
+              peakPricing={peakPricing}
+              onPeakPricingChange={
+                supportsBillingMultiplier ? setPeakPricing : undefined
+              }
               localProxyHeadersOverride={localProxyHeadersOverride}
               onLocalProxyHeadersOverrideChange={setLocalProxyHeadersOverride}
               localProxyBodyOverride={localProxyBodyOverride}
@@ -3044,6 +3063,10 @@ function ProviderFormFull({
                 onBillingMultiplierChange={
                   supportsBillingMultiplier ? setBillingMultiplier : undefined
                 }
+                peakPricing={peakPricing}
+                onPeakPricingChange={
+                  supportsBillingMultiplier ? setPeakPricing : undefined
+                }
                 localProxyHeadersOverride={localProxyHeadersOverride}
                 onLocalProxyHeadersOverrideChange={setLocalProxyHeadersOverride}
                 localProxyBodyOverride={localProxyBodyOverride}
@@ -3117,6 +3140,10 @@ function ProviderFormFull({
               billingMultiplier={billingMultiplier}
               onBillingMultiplierChange={
                 supportsBillingMultiplier ? setBillingMultiplier : undefined
+              }
+              peakPricing={peakPricing}
+              onPeakPricingChange={
+                supportsBillingMultiplier ? setPeakPricing : undefined
               }
             />
           )}
