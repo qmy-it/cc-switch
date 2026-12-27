@@ -15,6 +15,7 @@ import { useRequestDetail } from "@/lib/query/usage";
 import { copyText } from "@/lib/clipboard";
 import { toast } from "@/lib/toast";
 import {
+  isAgyUsagePending,
   isUnpricedUsage,
   pricingTiers,
   providerMultiplier,
@@ -284,7 +285,7 @@ function useDetailSections(request: RequestLog) {
   }
   if (tiers.speed) {
     cost.push({
-      key: tiers.speed.kind,
+      key: "speed",
       label: t(`usage.${tiers.speed.kind}Mode`),
       value: `×${tiers.speed.rate}`,
     });
@@ -406,6 +407,17 @@ function useDetailSections(request: RequestLog) {
     }
   }
 
+  if (isAgyUsagePending(request)) {
+    const unknown = (label: string) => [
+      { key: "unknown", label, value: t("common.unknown"), muted: true },
+    ];
+    return {
+      basic,
+      performance,
+      tokens: unknown(t("usage.detail.total")),
+      cost: unknown(t("usage.detail.total")),
+    };
+  }
   return { basic, tokens, cost, performance };
 }
 

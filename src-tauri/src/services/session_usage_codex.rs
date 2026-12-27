@@ -230,7 +230,7 @@ struct ParsedTokenEvent {
     /// 避免把后面每次请求的 `event_index` 都往后挤。
     request_suffix: Option<String>,
     model: String,
-    tier: SpeedTier,
+    speed: SpeedTier,
     reasoning_effort: Option<String>,
     timestamp: Option<String>,
     /// 按事件时间戳估出来的请求耗时（含首字等待）和首字时间；估不出来为 None。
@@ -1062,7 +1062,7 @@ struct PendingUsageRecord {
     usage: CumulativeTokens,
     timestamp: Option<String>,
     model: String,
-    tier: SpeedTier,
+    speed: SpeedTier,
     reasoning_effort: Option<String>,
 }
 
@@ -1089,7 +1089,7 @@ fn push_unmatched_usage(
         event_index: None,
         request_suffix: Some(format!("usage:{}", pending.key)),
         model: pending.model,
-        tier: pending.tier,
+        speed: pending.speed,
         reasoning_effort: pending.reasoning_effort,
         timestamp: pending.timestamp,
         timing: None,
@@ -1386,7 +1386,7 @@ fn resolve_continuation_baseline(
 #[allow(clippy::too_many_arguments)]
 fn inherit_continuation_tier(
     tier_known: &mut bool,
-    current_tier: &mut SpeedTier,
+    current_speed: &mut SpeedTier,
     is_continuation: bool,
     file_path: &Path,
     meta_thread_id: Option<&str>,
@@ -1400,12 +1400,12 @@ fn inherit_continuation_tier(
     if let Some(speed) =
         continuation_tier(file_path, meta_thread_id, history_base_id, rollout_index)
     {
-        *current_tier = speed;
+        *current_speed = speed;
     }
 }
 
 /// Same predecessor search as `resolve_continuation_baseline`. Unlike the token
-/// baseline, an unreadable predecessor only costs the Fast estimate, so it is
+/// baseline, an unreadable predecessor only costs the speed-tier estimate, so it is
 /// skipped instead of deferring the import.
 fn continuation_tier(
     file_path: &Path,
@@ -1435,7 +1435,7 @@ fn last_tier_in_file(path: &Path) -> Option<SpeedTier> {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
                 let payload = value.get("payload");
                 if value.get("type").and_then(serde_json::Value::as_str) == Some("turn_context") {
-                    if let Some(speed) = payload.and_then(SpeedTier::from_settings) {
+                    if let Some(speed) = payload.and_then(codex_pricing::speed_tier) {
                         tier = Some(speed);
                     }
                 } else if let Some(settings) = payload
@@ -1445,7 +1445,7 @@ fn last_tier_in_file(path: &Path) -> Option<SpeedTier> {
                     })
                     .and_then(|p| p.get("thread_settings"))
                 {
-                    tier = Some(codex_pricing::snapshot_tier(settings));
+                    tier = Some(codex_pricing::snapshot_speed(settings));
                 }
             }
         }
@@ -1492,7 +1492,7 @@ fn parse_codex_file_with_index(
     let mut meta_thread_id = None;
     let mut parent = ParentResolution::None;
     let mut current_model = "unknown".to_string();
-    let mut current_tier = SpeedTier::Standard;
+    let mut current_speed = SpeedTier::Standard;
     // A continuation page may record usage before its own tier signal; it then
     // inherits the tier the previous page ended with (looked up at most once).
     let mut tier_known = false;
@@ -1664,8 +1664,8 @@ fn parse_codex_file_with_index(
             }
             "turn_context" => {
                 if let Some(payload) = value.get("payload") {
-                    if let Some(speed) = SpeedTier::from_settings(payload) {
-                        current_tier = speed;
+                    if let Some(speed) = codex_pricing::speed_tier(payload) {
+                        current_speed = speed;
                         tier_known = true;
                     }
                     current_reasoning_effort = codex_reasoning_effort(payload)
@@ -1690,7 +1690,7 @@ fn parse_codex_file_with_index(
                     // turn_context. Only update attribution: the cumulative token
                     // baseline and duplicate snapshots still belong to the session.
                     if let Some(settings) = payload.get("thread_settings") {
-                        current_tier = codex_pricing::snapshot_tier(settings);
+                        current_speed = codex_pricing::snapshot_speed(settings);
                         tier_known = true;
                     }
                     if let Some(model) = payload
@@ -1740,7 +1740,7 @@ fn parse_codex_file_with_index(
                     .and_then(parse_cumulative_tokens);
                 inherit_continuation_tier(
                     &mut tier_known,
-                    &mut current_tier,
+                    &mut current_speed,
                     is_continuation,
                     file_path,
                     meta_thread_id.as_deref(),
@@ -1748,7 +1748,7 @@ fn parse_codex_file_with_index(
                     rollout_index,
                 );
                 let mut request_model = None;
-                let mut request_tier = current_tier;
+                let mut request_speed = current_speed;
                 let mut request_reasoning_effort = current_reasoning_effort.clone();
                 if let Some(pending) = pending_usage.take() {
                     // 对得上的 last 已经由这条 token_count 入账。last 为 0 是远程压缩
@@ -1760,7 +1760,7 @@ fn parse_codex_file_with_index(
                     if covered {
                         // 档位和模型可能在请求结束和补写 token_count 之间变更。
                         // 优先使用 token_count 明确回报的模型，否则沿用请求当时的设置。
-                        request_tier = pending.tier;
+                        request_speed = pending.speed;
                         request_reasoning_effort = pending.reasoning_effort;
                         if reported_model.is_none() && pending.model != "unknown" {
                             request_model = Some(pending.model);
@@ -1880,7 +1880,7 @@ fn parse_codex_file_with_index(
                     event_index: nonzero_index,
                     request_suffix: None,
                     model: request_model.unwrap_or_else(|| current_model.clone()),
-                    tier: request_tier,
+                    speed: request_speed,
                     reasoning_effort: request_reasoning_effort,
                     timestamp,
                     timing,
@@ -1910,7 +1910,7 @@ fn parse_codex_file_with_index(
                 };
                 inherit_continuation_tier(
                     &mut tier_known,
-                    &mut current_tier,
+                    &mut current_speed,
                     is_continuation,
                     file_path,
                     meta_thread_id.as_deref(),
@@ -1925,7 +1925,7 @@ fn parse_codex_file_with_index(
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned),
                     model: current_model.clone(),
-                    tier: current_tier,
+                    speed: current_speed,
                     reasoning_effort: current_reasoning_effort.clone(),
                 });
             }
@@ -2974,11 +2974,11 @@ fn sync_single_codex_file(
         .cursors
         .get(&file_path_str)
         .and_then(|c| c.last_byte_offset);
-    let state = pass
-        .cursors
-        .get(&file_path_str)
-        .and_then(|cursor| cursor.parser_state.as_deref());
-    let legacy = last_offset > 0 && reprice::needs_repair(state);
+    let legacy = last_offset > 0
+        && pass
+            .cursors
+            .get(&file_path_str)
+            .is_none_or(|cursor| cursor.parser_state.is_none());
     let unchanged =
         file_modified == last_modified && last_byte_offset == i64::try_from(file_size).ok();
     if unchanged && (!legacy || !reprice::has_retained_usage(db, file_path)?) {
@@ -3169,7 +3169,6 @@ fn sync_single_codex_file(
             root_thread_id,
             replay_prefix,
             last_offset,
-            state.is_some(),
             &mut pass.pricing,
         )?;
         if unchanged {
@@ -3232,7 +3231,7 @@ fn sync_single_codex_file(
                 provider,
                 &event.delta,
                 &event.model,
-                event.tier,
+                event.speed,
                 event.reasoning_effort.as_deref(),
                 Some(session_thread_id),
                 event.timestamp.as_deref(),
@@ -3309,7 +3308,7 @@ fn insert_codex_session_entry_on_conn(
     provider: &str,
     delta: &DeltaTokens,
     model: &str,
-    tier: SpeedTier,
+    speed: SpeedTier,
     reasoning_effort: Option<&str>,
     session_id: Option<&str>,
     timestamp: Option<&str>,
@@ -3329,8 +3328,6 @@ fn insert_codex_session_entry_on_conn(
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0)
         });
-    let multiplier = tier.session_multiplier(model, created_at);
-    let pricing_tier = codex_pricing::session_pricing_tier(model, multiplier, delta.input);
 
     let dedup_key = DedupKey {
         app_type: "codex",
@@ -3355,6 +3352,8 @@ fn insert_codex_session_entry_on_conn(
         );
     }
 
+    let multiplier = codex_pricing::multiplier(model, speed, created_at);
+    let pricing_tier = codex_pricing::pricing_tier("codex", model, speed, created_at, delta.input);
     let pricing = pricing_cache
         .entry(model.to_string())
         .or_insert_with(|| find_codex_pricing(conn, model));

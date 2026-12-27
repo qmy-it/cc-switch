@@ -254,7 +254,7 @@ describe("RequestLogTable", () => {
             latencyMs: 10_000,
             dataSource: "codex_session",
           },
-          // 会话日志推出了首字：首字带 ≈，速度仍按整段耗时估
+          // 会话日志推出了首字：首字带 ≈，速度减去首字，900 token / 6.7 s ≈ 134
           {
             ...base,
             requestId: "session-first-token",
@@ -293,10 +293,17 @@ describe("RequestLogTable", () => {
     expect(rows).toHaveLength(6);
     const headers = screen.getAllByRole("columnheader");
     expect(headers[3]).toHaveTextContent("usage.model");
-    expect(headers).toHaveLength(10);
-    expect(
-      screen.queryByRole("columnheader", { name: "usage.reasoningEffort" }),
-    ).not.toBeInTheDocument();
+    expect(headers[4]).toHaveTextContent("usage.reasoningEffort");
+    expect(headers).toHaveLength(11);
+    // 没记录的显示「—」；明确关闭的照原样显示 none
+    expect(rows.map((row) => row.children[4].textContent)).toEqual([
+      "xhigh",
+      "none",
+      "—",
+      "high",
+      "—",
+      "—",
+    ]);
     const user = userEvent.setup();
     for (const [index, effort] of [
       [0, "xhigh"],
@@ -339,7 +346,7 @@ describe("RequestLogTable", () => {
       "usage.estimatedTimingTip",
     );
     expect(firstTokenCell(rows[3])).toHaveTextContent("—");
-    expect(speedCell(rows[4])).toHaveTextContent("≈90tok/s");
+    expect(speedCell(rows[4])).toHaveTextContent("≈134tok/s");
     expect(firstTokenCell(rows[4])).toHaveTextContent("≈3.3s");
     expect(firstTokenCell(rows[4])).toHaveAttribute(
       "title",
@@ -514,6 +521,42 @@ describe("RequestLogTable optional columns", () => {
     useRequestLogsMock.mockReset();
   });
 
+  it("distinguishes unreported Antigravity stream usage from zero cost", () => {
+    const id = "agy:s:1";
+    useRequestLogsMock.mockReturnValue({
+      data: {
+        data: [
+          {
+            ...base,
+            appType: "agy",
+            model: id,
+            requestId: id,
+            outputTokens: 0,
+            statusCode: 429,
+            latencyMs: 400,
+          },
+        ],
+        total: 1,
+        page: 0,
+        pageSize: 20,
+      },
+      isLoading: false,
+    });
+    render(
+      <RequestLogTable
+        range={{ preset: "today" }}
+        refreshIntervalMs={0}
+        columns={allColumns}
+      />,
+    );
+    screen.getByTitle(id).setAttribute("data-request", id);
+    const cell = cellsOf(id);
+    expect(cell("usage.cost")).toHaveTextContent("common.unknown");
+    expect(cell("usage.freshInput")).toHaveTextContent("—");
+    expect(cell("usage.outputTokens")).toHaveTextContent("—");
+    expect(cell("usage.statusCode")).toHaveTextContent("429");
+  });
+
   it("shows only the default columns unless told otherwise", () => {
     useRequestLogsMock.mockReturnValue({
       data: { data: [], total: 0, page: 0, pageSize: 20 },
@@ -525,9 +568,9 @@ describe("RequestLogTable optional columns", () => {
     const headers = screen
       .getAllByRole("columnheader")
       .map((th) => th.textContent);
-    expect(headers).toHaveLength(10);
+    expect(headers).toHaveLength(11);
     expect(headers).not.toContain("usage.logColumns.hitRate");
-    expect(screen.getByText("usage.noData")).toHaveAttribute("colspan", "10");
+    expect(screen.getByText("usage.noData")).toHaveAttribute("colspan", "11");
   });
 
   it("labels Codex surcharges and keeps only the provider's share as the multiplier", async () => {
@@ -544,20 +587,12 @@ describe("RequestLogTable optional columns", () => {
           },
           {
             ...base,
-            requestId: "ultra",
-            appType: "codex",
-            costMultiplier: "3",
-            totalCostUsd: "0.5",
-            pricingTier: "ultrafast",
-          },
-          {
-            ...base,
             requestId: "plain",
             appType: "codex",
             totalCostUsd: "0.5",
           },
         ].map((log) => ({ ...log, model: log.requestId })),
-        total: 3,
+        total: 2,
         page: 0,
         pageSize: 20,
       },
@@ -566,7 +601,7 @@ describe("RequestLogTable optional columns", () => {
     render(
       <RequestLogTable range={{ preset: "today" }} refreshIntervalMs={0} />,
     );
-    for (const id of ["both", "plain", "ultra"]) {
+    for (const id of ["both", "plain"]) {
       screen.getByText(id).setAttribute("data-request", id);
     }
 
@@ -579,12 +614,6 @@ describe("RequestLogTable optional columns", () => {
     expect(
       within(cellsOf("plain")("usage.model")).queryByRole("img"),
     ).toBeNull();
-
-    expect(
-      within(cellsOf("ultra")("usage.model")).getByRole("img", {
-        name: "usage.ultrafastMode",
-      }),
-    ).toBeInTheDocument();
 
     const both = cellsOf("both")("usage.cost");
     const layers = within(both).getByRole("img", { name: "usage.longContext" });

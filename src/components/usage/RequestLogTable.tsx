@@ -18,6 +18,7 @@ import { PricingMark } from "./PricingMark";
 import { AppGlyph, APP_DISPLAY_NAME } from "@/components/shell/AppGlyph";
 import type { AppId } from "@/lib/api";
 import {
+  isAgyUsagePending,
   isUnpricedUsage,
   omitsCacheWrites,
   pricingTiers,
@@ -404,7 +405,7 @@ export function RequestLogTable({
     const providerLabel = getUsageProviderLabel(log.providerName, t);
     const provider = providerLabel.shortLabel;
     const exactTps = formatOutputTokensPerSecond(log);
-    // 会话日志导入的请求没有首字计时，速度是按日志时间戳估的，前面带 ≈
+    // 会话日志导入的请求，速度是按日志时间戳估的，前面带 ≈
     const estimatedTps =
       exactTps == null ? formatEstimatedTokensPerSecond(log) : null;
     const tps = exactTps ?? estimatedTps;
@@ -433,7 +434,7 @@ export function RequestLogTable({
               ? t("usage.estimatedTimingTip", timing)
               : undefined;
     const tiers = pricingTiers(log);
-    // 速度档位的倍率 单独标出来，成本倍率只剩供应商自己的那部分
+    // 速度档的加价单独标出来，成本倍率只剩供应商自己的那部分
     const multiplier = providerMultiplier(
       parseFiniteNumber(log.costMultiplier),
       tiers.speed?.rate,
@@ -546,6 +547,17 @@ export function RequestLogTable({
               {tiers.speed && <PricingMark kind={tiers.speed.kind} />}
             </span>
           </HoverTip>
+        </td>
+      ),
+      // 「—」是来源没记录，不代表思考已关闭（关闭时记的是 none / off）
+      reasoningEffort: (
+        <td
+          className={cn(
+            usageTable.td,
+            !log.reasoningEffort && usageTable.muted,
+          )}
+        >
+          {log.reasoningEffort || "—"}
         </td>
       ),
       freshInput: (
@@ -693,6 +705,25 @@ export function RequestLogTable({
         </td>
       ),
     };
+
+    if (isAgyUsagePending(log)) {
+      const unknown = t("common.unknown");
+      const muted = cn(usageTable.td, usageTable.muted);
+      cells.cost = <td className={muted}>{unknown}</td>;
+      for (const id of [
+        "freshInput",
+        "output",
+        "cacheRead",
+        "cacheWrite",
+        "hitRate",
+      ] as const) {
+        cells[id] = (
+          <td className={muted} title={unknown}>
+            —
+          </td>
+        );
+      }
+    }
 
     return (
       <tr

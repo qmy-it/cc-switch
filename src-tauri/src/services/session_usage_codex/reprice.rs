@@ -3,20 +3,12 @@
 
 use super::*;
 
-const PREVIOUS: &str = "codex-pricing-v1";
-pub(super) const VERSION: &str = "codex-pricing-v1-ultrafast";
-
-pub(super) fn needs_repair(state: Option<&str>) -> bool {
-    matches!(state, None | Some(PREVIOUS))
-}
+pub(super) const VERSION: &str = "codex-pricing-v1";
 
 pub(super) fn mark_checked(db: &Database, path: &str) -> Result<(), AppError> {
-    lock_conn!(db.conn)
-        .prepare_cached(
-            "UPDATE session_log_sync SET parser_state = ?1
-         WHERE file_path = ?2 AND (parser_state IS NULL OR parser_state = ?3)",
-        )?
-        .execute([VERSION, path, PREVIOUS])?;
+    lock_conn!(db.conn).prepare_cached(
+        "UPDATE session_log_sync SET parser_state = ?1 WHERE file_path = ?2 AND parser_state IS NULL",
+    )?.execute([VERSION, path])?;
     Ok(())
 }
 
@@ -48,7 +40,6 @@ pub(super) fn repair(
     id: &str,
     replay_prefix: usize,
     offset: i64,
-    ultrafast_only: bool,
     cache: &mut HashMap<String, Option<ModelPricing>>,
 ) -> Result<(), AppError> {
     let events = parsed
@@ -58,8 +49,7 @@ pub(super) fn repair(
         .chain(&parsed.usage_record_events)
         .filter(|event| {
             event.line_offset <= offset
-                && (!ultrafast_only || event.tier == SpeedTier::Ultrafast)
-                && (event.tier != SpeedTier::Standard
+                && (event.speed != SpeedTier::Standard
                     || event.delta.input > codex_pricing::LONG_CONTEXT_THRESHOLD)
                 && codex_pricing::supports_tiers(&event.model)
         })
@@ -87,34 +77,23 @@ pub(super) fn repair(
             let price = cache
                 .entry(model.clone())
                 .or_insert_with(|| find_codex_pricing(&tx, model));
-            let multiplier = event.tier.session_multiplier(model, timestamp.timestamp());
-            if event.tier == SpeedTier::Ultrafast && multiplier == Decimal::ONE {
-                continue;
-            }
+            let multiplier = codex_pricing::multiplier(model, event.speed, timestamp.timestamp());
             let costs = codex_costs(&usage, model, price, multiplier);
             let legacy = cost_columns("codex", &usage, price.as_ref(), Decimal::ONE);
             let standard = codex_costs(&usage, model, price, Decimal::ONE);
-            // Old missing-price backfills truncated each field to six decimals.
-            // Match all five strings rather than relaxing the total-cost comparison.
-            let fixed = legacy.each_ref().map(|value| {
-                let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-                format!("{whole}.{fraction:0<6.6}")
-            });
 
             // Only replace the old estimate, a zero amount or the standard rate
             // just calculated by startup backfill. Preserve custom historical costs.
             tx.prepare_cached(
                 "UPDATE proxy_request_logs SET input_cost_usd=?1, output_cost_usd=?2,
                     cache_read_cost_usd=?3, cache_creation_cost_usd=?4,
-                    total_cost_usd=?5, cost_multiplier=?6, pricing_tier=?23
+                    total_cost_usd=?5, cost_multiplier=?6, pricing_tier=?17
                  WHERE request_id=?7 AND app_type='codex' AND data_source='codex_session'
                     AND model=?8 AND created_at=?9 AND input_tokens=?10 AND output_tokens=?11
                     AND cache_read_tokens=?12 AND cache_creation_tokens=?13
                     AND input_token_semantics=?14 AND pricing_model IS NULL
                     AND CAST(cost_multiplier AS REAL)=1
-                    AND (CAST(total_cost_usd AS REAL) IN (0, CAST(?15 AS REAL), CAST(?16 AS REAL))
-                         OR (?17 AND (input_cost_usd, output_cost_usd, cache_read_cost_usd,
-                             cache_creation_cost_usd, total_cost_usd) = (?18, ?19, ?20, ?21, ?22)))",
+                    AND CAST(total_cost_usd AS REAL) IN (0, CAST(?15 AS REAL), CAST(?16 AS REAL))",
             )?
             .execute(rusqlite::params![
                 costs[0],
@@ -133,13 +112,13 @@ pub(super) fn repair(
                 INPUT_TOKEN_SEMANTICS_TOTAL,
                 legacy[4],
                 standard[4],
-                event.tier == SpeedTier::Ultrafast,
-                fixed[0],
-                fixed[1],
-                fixed[2],
-                fixed[3],
-                fixed[4],
-                codex_pricing::session_pricing_tier(model, multiplier, usage.input_tokens)
+                codex_pricing::pricing_tier(
+                    "codex",
+                    model,
+                    event.speed,
+                    timestamp.timestamp(),
+                    usage.input_tokens
+                )
             ])?;
         }
         tx.commit()?;

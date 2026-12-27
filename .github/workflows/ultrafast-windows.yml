@@ -16,7 +16,7 @@ jobs:
       - run: >-
           cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --
           session_usage_codex codex_pricing legacy_codex_session_rows_get_a_derived_tier
-          mode::stack:: stack_picker
+          mode::stack:: stack_picker stack_role_bindings
           stack_models_join_the_claude_contract the_stack_model_picker
           stack_models_leave_the_client_file stack_mode_sends_default_requests
           stacked_requests_go_to_one_provider --test-threads=1

@@ -2569,80 +2569,6 @@ fn assert_codex_tiers(db: &Database, expected: &[Option<&str>]) -> Result<(), Ap
 }
 
 #[test]
-fn codex_ultrafast_requires_all_six_decimal_costs_to_match() -> Result<(), AppError> {
-    let db = Database::memory()?;
-    let dir = tempdir().unwrap();
-    let file = rollout_path(dir.path(), PARENT_ID);
-    let model = "gpt-6.2-sol";
-    let mut ultra = turn_context_for_model_at(model, "2026-12-01T00:00:01Z");
-    ultra["payload"]["service_tier"] = serde_json::json!("ultrafast");
-    write_jsonl(
-        &file,
-        &[
-            session_meta(PARENT_ID),
-            ultra,
-            token_count_at(108, 58, 10, "2026-12-01T00:00:02Z"),
-            token_count_at(216, 116, 20, "2026-12-01T00:00:03Z"),
-        ],
-    );
-    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 2);
-    lock_conn!(db.conn).execute_batch(
-        "UPDATE session_log_sync SET parser_state='codex-pricing-v1';
-         UPDATE proxy_request_logs SET cost_multiplier='1.0', input_cost_usd='0.000100',
-             output_cost_usd='0.000100', cache_read_cost_usd='0.000005',
-             cache_creation_cost_usd='0.000000', total_cost_usd='0.000205';
-         UPDATE proxy_request_logs SET input_cost_usd='0.000101'
-             WHERE created_at=strftime('%s','2026-12-01T00:00:03Z');",
-    )?;
-    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
-    assert_codex_costs(&db, &[(model, 3, "0.0006174"), (model, 1, "0.000205")])
-}
-
-#[test]
-fn codex_ultrafast_prices_by_request_time_and_repairs_v1_once() -> Result<(), AppError> {
-    let db = Database::memory()?;
-    let dir = tempdir().unwrap();
-    let file = rollout_path(dir.path(), PARENT_ID);
-    let model = "gpt-6.2-sol";
-    let mut ultra = thread_settings_at(serde_json::json!(model), "2027-03-01T07:59:58Z");
-    ultra["payload"]["thread_settings"]["service_tier"] = serde_json::json!("ultrafast");
-    let mut fast = turn_context_for_model_at(model, "2027-03-01T08:00:01Z");
-    fast["payload"]["service_tier"] = serde_json::json!("priority");
-    write_jsonl(
-        &file,
-        &[
-            session_meta(PARENT_ID),
-            ultra,
-            token_count_at(100, 50, 10, "2027-03-01T07:59:59Z"),
-            token_count_at(200, 100, 20, "2027-03-01T08:00:00Z"),
-            fast,
-            token_count_at(300, 150, 30, "2027-03-01T08:00:02Z"),
-            thread_settings_at(serde_json::json!(model), "2027-03-01T08:00:03Z"),
-            token_count_at(400, 200, 40, "2027-03-01T08:00:04Z"),
-        ],
-    );
-    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 4);
-    let expected = [
-        (model, 3, "0.000615"),
-        (model, 6, "0.00123"),
-        (model, 2, "0.00041"),
-        (model, 1, "0.000205"),
-    ];
-    let tiers = [Some("ultrafast"), Some("ultrafast"), Some("fast"), None];
-    assert_codex_costs(&db, &expected)?;
-    assert_codex_tiers(&db, &tiers)?;
-    lock_conn!(db.conn).execute_batch(
-        "UPDATE session_log_sync SET parser_state='codex-pricing-v1';
-         UPDATE proxy_request_logs SET cost_multiplier='1', total_cost_usd='0.000205', pricing_tier=NULL
-         WHERE cost_multiplier IN ('3','6');",
-    )?;
-    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
-    assert_codex_costs(&db, &expected)?;
-    assert_codex_tiers(&db, &tiers)?;
-    assert_unchanged_codex_file_is_skipped(&db, &file)
-}
-
-#[test]
 fn codex_fast_pricing_follows_each_request_and_survives_backfill() -> Result<(), AppError> {
     let db = Database::memory()?;
     let dir = tempdir().unwrap();
@@ -2677,6 +2603,44 @@ fn codex_fast_pricing_follows_each_request_and_survives_backfill() -> Result<(),
     ];
     assert_codex_costs(&db, &expected)?;
     assert_codex_tiers(&db, &[None, Some("fast"), None])?;
+    lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET total_cost_usd = '0'", [])?;
+    assert_eq!(db.backfill_missing_usage_costs()?, 3);
+    assert_codex_costs(&db, &expected)
+}
+
+#[test]
+fn codex_ultrafast_is_priced_and_labelled_apart_from_fast() -> Result<(), AppError> {
+    let db = Database::memory()?;
+    let dir = tempdir().unwrap();
+    let file = rollout_path(dir.path(), PARENT_ID);
+    let model = "gpt-6.2-sol";
+    let ultrafast = |timestamp: &str| {
+        let mut settings = thread_settings_at(serde_json::json!(model), timestamp);
+        settings["payload"]["thread_settings"]["service_tier"] = serde_json::json!("ultrafast");
+        settings
+    };
+    write_jsonl(
+        &file,
+        &[
+            session_meta(PARENT_ID),
+            turn_context_for_model_at(model, "2026-12-25T03:00:01Z"),
+            token_count_at(100, 50, 10, "2026-12-25T03:00:02Z"),
+            ultrafast("2026-12-25T03:00:03Z"),
+            token_count_at(200, 100, 20, "2026-12-25T03:00:05Z"),
+            // The promotional rate is over.
+            token_count_at(300, 150, 30, "2027-03-02T03:00:05Z"),
+        ],
+    );
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 3);
+
+    // 50 fresh input, 50 cached input and 10 output tokens cost $0.000205.
+    let expected = [
+        (model, 1, "0.000205"),
+        (model, 3, "0.000615"),
+        (model, 6, "0.00123"),
+    ];
+    assert_codex_costs(&db, &expected)?;
+    assert_codex_tiers(&db, &[None, Some("ultrafast_x3"), Some("ultrafast_x6")])?;
     lock_conn!(db.conn).execute("UPDATE proxy_request_logs SET total_cost_usd = '0'", [])?;
     assert_eq!(db.backfill_missing_usage_costs()?, 3);
     assert_codex_costs(&db, &expected)
@@ -3184,7 +3148,8 @@ fn orca_accounts_have_separate_stats_without_rebilling_copied_rollouts() -> Resu
     assert_eq!(orca[0].request_count, 1);
     assert_eq!(orca[0].total_tokens, 220);
     let count: i64 = lock_conn!(db.conn).query_row(
-        "SELECT COUNT(*) FROM proxy_request_logs WHERE provider_id=?1 AND cost_multiplier='3'",
+        "SELECT COUNT(*) FROM proxy_request_logs
+         WHERE provider_id=?1 AND cost_multiplier='3' AND pricing_tier='ultrafast_x3'",
         [ORCA_PROVIDER],
         |row| row.get(0),
     )?;
