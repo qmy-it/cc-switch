@@ -272,7 +272,7 @@ const OPENCODE_V2_NPM_PACKAGE: &str = "@opencode/cli";
 const KIMI_V2_NPM_PACKAGE: &str = "@moonshot-ai/kimi";
 
 /// 顺序即「应用」页与批量安装 / 升级的顺序。
-static TOOLS: [ToolSpec; 17] = [
+static TOOLS: [ToolSpec; 18] = [
     ToolSpec::npm("claude", "Claude Code", "@anthropic-ai/claude-code")
         .npm_install_args(
             " --ignore-scripts=false --include=optional --allow-scripts=@anthropic-ai/claude-code",
@@ -312,12 +312,13 @@ static TOOLS: [ToolSpec; 17] = [
     // 那份上，pnpm/bun 各用自己的命令，原生版走官方 installer），装完核对版本；失败或认不出
     // 安装方式（会提示手动 `npm install -g`）时 exit 1，由 `|| <npm fallback>` 兜底。
     // 依赖没有 install 脚本，npm 12 不需要 `--allow-scripts`。
-    ToolSpec::npm("codebuddy", "CodeBuddy CLI", "@tencent-ai/codebuddy-code")
+    ToolSpec::npm("codebuddy", "WorkBuddy Code", "@tencent-ai/codebuddy-code")
         .official_update("update"),
     // Qoder CLI 国际版 / 国内版是两个不同的 CLI（`qodercli` / `qoderclicn`），同一个应用按
     // `qoderEdition` 只管其中一个。新装走官方原生 installer；旧的 npm 安装照常锚定升级。
     ToolSpec::npm("qoder", "Qoder CLI", "@qoder-ai/qodercli").official_update("update"),
     ToolSpec::npm("qodercn", "Qoder CLI CN", "@qodercn-ai/qoderclicn").official_update("update"),
+    ToolSpec::not_on_npm("step", "Step Code").official_update("update"),
 ];
 
 /// 工具 ID 对应的可执行文件名。Qoder 的 `qoder` / `qodercn` 是和 IDE 共用的分发器，
@@ -1048,15 +1049,42 @@ fn windows_powershell_non_interactive_script(body: &str) -> String {
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn is_file_mode_powershell_installer_url(url: &str) -> bool {
+    matches!(
+        url,
+        "https://grok.com/product/build/install.ps1" | "https://x.ai/cli/unified/install.ps1"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn windows_powershell_batch(command: &str, launcher: &Path) -> Result<String, String> {
     let url = extract_windows_powershell_installer_url(command)?;
     let launcher = windows_shell_compatible_path(launcher);
     let executable = win_double_quote(&launcher.to_string_lossy().replace('%', "%%"));
     // Scope ErrorAction Stop to the download so upstream install.ps1 non-terminating
-    // errors keep their default behavior while network failures abort before iex.
-    let script = windows_powershell_non_interactive_script(&format!(
-        "$__cc_switch_script = Invoke-RestMethod -Uri '{url}' -ErrorAction Stop; Invoke-Expression $__cc_switch_script"
-    ));
+    // errors keep their default behavior while network failures abort before running.
+    // Grok's unified install.ps1 only calls `exit 1` when `$PSCommandPath` is non-empty
+    // (exiting 0 under `irm | iex`), so stage it to a temporary `.ps1` and run `-File`.
+    let body = if is_file_mode_powershell_installer_url(url) {
+        let ps_single_quoted = launcher.to_string_lossy().replace('\'', "''");
+        format!(
+            "$__cc_switch_ps1 = Join-Path ([IO.Path]::GetTempPath()) ('cc-switch-install-' + [guid]::NewGuid().ToString('N') + '.ps1'); \
+             try {{ \
+               [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
+               $__cc_switch_script = Invoke-RestMethod -Uri '{url}' -ErrorAction Stop; \
+               [IO.File]::WriteAllText($__cc_switch_ps1, $__cc_switch_script, (New-Object Text.UTF8Encoding $true)); \
+               & '{ps_single_quoted}' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $__cc_switch_ps1; \
+               if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} \
+             }} finally {{ \
+               Remove-Item -LiteralPath $__cc_switch_ps1 -Force -ErrorAction SilentlyContinue \
+             }}"
+        )
+    } else {
+        format!(
+            "$__cc_switch_script = Invoke-RestMethod -Uri '{url}' -ErrorAction Stop; Invoke-Expression $__cc_switch_script"
+        )
+    };
+    let script = windows_powershell_non_interactive_script(&body);
     let encoded = tool_lifecycle_command::powershell_encoded_command(&script);
     Ok(format!(
         "@echo off\r\n@chcp 65001>nul\r\n{executable} -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}\r\n"
@@ -1757,7 +1785,7 @@ pub async fn run_tool_lifecycle_action(
         .await;
     if codex && result.is_ok() {
         // 模型目录里的 GPT 行按 Codex 自带的列表写：升级后重读一次。
-        crate::services::provider::codex_official_models::recheck_bundled_after_upgrade();
+        crate::services::provider::codex_official_models::recheck_bundled();
     }
     result
 }
@@ -3050,7 +3078,14 @@ async fn tool_installation_reports(
                 let update_plan = default_install(&installs)
                     .and_then(|install| plan_selected_tool_update(tool, install));
                 let (update, needs_confirmation) = if uses_wsl {
-                    (UpdateCommand::Static(String::new()), false)
+                    #[cfg(target_os = "windows")]
+                    let cmd = wsl_tool_action_shell_command(tool, ToolLifecycleAction::Update)
+                        .map_or(UpdateCommand::Unmanaged, |_| {
+                            UpdateCommand::Static(String::new())
+                        });
+                    #[cfg(not(target_os = "windows"))]
+                    let cmd = UpdateCommand::Static(String::new());
+                    (cmd, false)
                 } else {
                     plan_command_for(tool, &installs)
                 };
@@ -3406,6 +3441,11 @@ pub async fn get_official_workbuddy_installation(
     None
 }
 
+/// 解析并校验本机已安装的 Step Code 可执行文件（排除同名的 Smallstep CLI）。
+pub(crate) fn resolve_verified_step_binary() -> Option<PathBuf> {
+    tool_discovery::locate_verified_step_binary()
+}
+
 /// 这个工具的配置目录是不是指向 WSL（只有 Windows 上会是）。
 pub(crate) fn tool_runs_in_wsl(tool: &str) -> bool {
     #[cfg(target_os = "windows")]
@@ -3428,6 +3468,7 @@ pub(super) fn wsl_distro_for_tool(tool: &str) -> Option<String> {
         "qodercn" => {
             crate::settings::get_qoder_override_dir(crate::qoder_config::QoderEdition::Cn)?
         }
+        "step" => crate::settings::get_override_dir(&crate::app_config::AppType::StepCode)?,
         id => {
             let app = id.parse::<crate::app_config::AppType>().ok()?;
             crate::settings::get_override_dir(&app)?
@@ -3663,6 +3704,15 @@ mod tests {
         }
         assert!(app_install_command("codex", InstallMethod::Curl, "windows").is_err());
         assert_eq!(
+            app_install_command("grok", InstallMethod::Powershell, "windows"),
+            Ok("irm https://grok.com/product/build/install.ps1 | iex")
+        );
+        for platform in ["macos", "linux"] {
+            let cmd = app_install_command("grok", InstallMethod::Curl, platform).unwrap();
+            assert!(cmd.contains("https://x.ai/cli/unified/install.sh"), "{cmd}");
+            assert!(!cmd.contains("https://x.ai/cli/install.sh"), "{cmd}");
+        }
+        assert_eq!(
             app_install_command("codebuddy", InstallMethod::Npm, "windows"),
             Ok("npm install -g @tencent-ai/codebuddy-code")
         );
@@ -3894,10 +3944,22 @@ mod tests {
                 script.contains("Invoke-RestMethod -Uri 'https://"),
                 "{script}"
             );
-            assert!(
-                script.contains("' -ErrorAction Stop; Invoke-Expression $__cc_switch_script"),
-                "{script}"
-            );
+            if app == "grok" {
+                assert!(
+                    script.contains("' -ErrorAction Stop;")
+                        && script.contains(
+                            "& 'C:\\Users\\o''brien%20\\powershell.exe' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $__cc_switch_ps1"
+                        )
+                        && script.contains("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }")
+                        && !script.contains("Invoke-Expression"),
+                    "{script}"
+                );
+            } else {
+                assert!(
+                    script.contains("' -ErrorAction Stop; Invoke-Expression $__cc_switch_script"),
+                    "{script}"
+                );
+            }
         }
 
         for bad in [

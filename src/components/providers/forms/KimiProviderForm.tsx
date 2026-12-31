@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/select";
 import { useLatestRef } from "@/hooks/useLatestRef";
 import { useModelMetadataFill } from "@/hooks/useModelMetadataFill";
+import { useTypedModelId } from "@/hooks/useTypedModelId";
 import {
   fetchModelsForConfig,
   showFetchModelsError,
@@ -348,6 +349,7 @@ export function KimiProviderForm({
       });
   }, [apiKey, baseUrl, headersKey, isOfficial, providerId, providerType, t]);
 
+  const typedModelId = useTypedModelId();
   const fillModelMetadata = useModelMetadataFill({
     baseUrl,
     presets: kimiPresetModelSources,
@@ -425,15 +427,6 @@ export function KimiProviderForm({
     <ProviderPresetSelector
       selectedPresetId={presetId}
       presetEntries={PRESETS}
-      presetCategoryLabels={{
-        custom: t("providerPreset.custom"),
-        cn_official: t("providerForm.categoryCnOfficial"),
-        third_party: t("providerPreset.group.thirdparty"),
-        aggregator: t("providerPreset.group.thirdparty"),
-        cloud_provider: t("providerPreset.group.cloud"),
-        local: t("providerPreset.group.local"),
-      }}
-      category={category}
       onPresetChange={(id) => {
         setPresetId(id);
         if (id === KIMI_ACCOUNT_PRESET_ID) return;
@@ -716,6 +709,9 @@ export function KimiProviderForm({
                           onChange={(e) =>
                             updateModel(key, { model: e.target.value })
                           }
+                          {...typedModelId((id) =>
+                            fillModelMetadataFor(key, id),
+                          )}
                           placeholder="model-id"
                           aria-label={t("opencode.modelId")}
                           aria-required
